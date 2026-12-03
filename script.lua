@@ -1,4 +1,3 @@
-
 -- Returns a random headline from lite.cnn.com
 function random_cnn_headline()
   local page = http.get("https://lite.cnn.com")
@@ -666,4 +665,191 @@ function wi_dem_gov_primary()
   return "Democratic primary data not found."
 end
 
+-- Max length of a wiki entry so it still fits in one IRC message.
+WIKI_MAX_MSG = 400
+
+-- Fits a Wikipedia entry into a single message.
+-- 1) If "title | extract | url" fits: return it unchanged.
+-- 2) Otherwise drop the URL and keep the full intro if that fits.
+-- 3) Otherwise keep the URL dropped and trim the intro to fit.
+-- title: article title | extract: intro text (may be empty) | url: canonical link
+function wiki_fit_entry(title, extract, url)
+  local max = WIKI_MAX_MSG or 400
+
+  local full = (extract ~= "") and (title .. " | " .. extract .. " | " .. url)
+    or (title .. " | " .. url)
+  if #full <= max then
+    return full
+  end
+
+  -- Too long: drop the URL, keep the whole intro if it fits on its own
+  local no_url = (extract ~= "") and (title .. " | " .. extract) or title
+  if #no_url <= max then
+    return no_url
+  end
+
+  -- Still too long: trim the intro so the entry fits (URL stays dropped)
+  local head = (extract ~= "") and (title .. " | ") or title
+  local budget = max - #head - 3
+  if budget < 20 then
+    return title:sub(1, max)
+  end
+  local trimmed = (extract:sub(1, budget):gsub("%s%S*$", "")) .. "..."
+  return head .. trimmed
+end
+
+-- Returns the Wikipedia page for a search query.
+-- Accepts partial or fuzzy queries (typos, lowercase, missing punctuation) and
+-- resolves redirects to the canonical article.
+-- Output: "Title | first-sentence(s) intro extract | https://en.wikipedia.org/wiki/Title"
+-- The link is dropped if the entry wouldn't fit entirely in one message
+-- (see wiki_fit_entry / WIKI_MAX_MSG).
+-- Note: Wikipedia blocks requests without a User-Agent, so the Wikipedia API
+-- request is routed through the r.jina.ai text proxy.
+-- query: free text search string (e.g. "poutine", "skibidi toilet", "einstein")
+function wikipedia_page(query)
+  if not query or #query == 0 then
+    return "Please provide a search query."
+  end
+
+  local function url_encode(s)
+    return (s:gsub("([^%w%-%_%.%~])", function(c)
+      return string.format("%%%02X", string.byte(c))
+    end))
+  end
+
+  -- Decode a JSON string body (\uXXXX and simple escapes)
+  local function json_unescape(s)
+    s = s:gsub('\\u(%x%x%x%x)', function(h)
+      local cp = tonumber(h, 16)
+      if cp < 0x80 then
+        return string.char(cp)
+      elseif cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+      else
+        return string.char(0xE0 + math.floor(cp / 0x1000),
+          0x80 + math.floor(cp / 0x40) % 0x40,
+          0x80 + cp % 0x40)
+      end
+    end)
+    s = s:gsub('\\(["\\/])', '%1')
+    s = s:gsub('\\n', ' '):gsub('\\t', ' '):gsub('\\r', ' ')
+    return s
+  end
+
+  -- Extract the raw value of a JSON string field, honoring escaped quotes
+  local function field(body, key)
+    local start = body:find('"' .. key .. '":"', 1, true)
+    if not start then return nil end
+    start = start + #key + 4
+    local i = start
+    while i <= #body do
+      local c = body:sub(i, i)
+      if c == "\\" then
+        i = i + 2
+      elseif c == '"' then
+        return json_unescape(body:sub(start, i - 1))
+      else
+        i = i + 1
+      end
+    end
+    return nil
+  end
+
+  -- Use the search generator so fuzzy/partial queries still resolve to an article
+  local api = "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=" ..
+    url_encode(query) ..
+    "&gsrlimit=1&prop=extracts|pageprops&ppprop=disambiguation&exintro=1&explaintext=1&exsentences=2&format=json&redirects=1"
+
+  local res = http.get("https://r.jina.ai/" .. api)
+  if not res then
+    return "Could not reach Wikipedia right now."
+  end
+
+  local content = res:match("Markdown Content:\n(.*)$") or res
+  local title = field(content, "title")
+  if not title then
+    return "No Wikipedia page found for \"" .. query .. "\"."
+  end
+
+  local extract = field(content, "extract") or ""
+  extract = extract:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+  local is_disambiguation = content:find('"disambiguation"', 1, true) ~= nil
+  if is_disambiguation then
+    extract = (extract .. " (disambiguation page)").gsub("^%s+", "")
+  end
+  if #extract > 400 then
+    extract = extract:sub(1, 400):gsub("%s%S*$", "") .. "..."
+  end
+
+  local url = "https://en.wikipedia.org/wiki/" .. url_encode(title:gsub(" ", "_"))
+
+  return wiki_fit_entry(title, extract, url)
+end
+
+-- Returns the current local time in Vancouver, Creston, Toronto and San Francisco.
+-- Computes timezones without a TZ library: uses UTC epoch time and applies fixed
+-- offsets, with North American DST rules applied only where a zone still observes DST.
+-- Vancouver: Pacific Daylight Time year-round (UTC-7, no DST switch — BC stays on DST)
+-- Toronto: Eastern (UTC-5, UTC-4 DST)
+-- San Francisco: Pacific (UTC-8, UTC-7 DST)
+-- Creston, BC: Mountain Standard year-round (UTC-7, no DST)
+-- Output: "Vancouver 4:41 PM | Creston 4:41 PM | Toronto 5:41 PM | San Francisco 2:41 PM"
+function clocks()
+  -- Days since 1970-01-01 (Howard Hinnant's days_from_civil), timezone independent
+  local function days_from_civil(y, m, d)
+    y = (m <= 2) and (y - 1) or y
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local doy = math.floor((153 * (m + ((m > 2) and -3 or 9)) + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+  end
+
+  -- 0 = Sunday
+  local function weekday(y, m, d)
+    return (days_from_civil(y, m, d) + 4) % 7
+  end
+
+  local function nth_sunday(y, m, n)
+    local w1 = weekday(y, m, 1)
+    return 1 + ((7 - w1) % 7) + (n - 1) * 7
+  end
+
+  -- US/Canada DST: 2nd Sunday of March 02:00 local standard time until
+  -- 1st Sunday of November 02:00 local daylight time.
+  local function in_dst(now, year, std_offset)
+    local start_epoch = days_from_civil(year, 3, nth_sunday(year, 3, 2)) * 86400
+      + (2 - std_offset) * 3600
+    local end_epoch = days_from_civil(year, 11, nth_sunday(year, 11, 1)) * 86400
+      + (2 - (std_offset + 1)) * 3600
+    return now >= start_epoch and now < end_epoch
+  end
+
+  local now = os.time()
+  local year = os.date("!*t", now).year
+
+  local zones = {
+    { "Vancouver",     -7, false },  -- permanent PDT (UTC-7) year-round
+    { "Creston",       -7, false },  -- Mountain time, no DST
+    { "Toronto",       -5, true  },
+    { "San Francisco", -8, true  },
+  }
+
+  local parts = {}
+  for _, z in ipairs(zones) do
+    local off = z[2]
+    if z[3] and in_dst(now, year, z[2]) then
+      off = off + 1
+    end
+    local t = os.date("!%I:%M %p", now + off * 3600):gsub("^0", "")
+    parts[#parts + 1] = z[1] .. " " .. t
+  end
+
+  return table.concat(parts, " | ")
+end
+
 register_command("hong", wi_dem_gov_primary, "Live Dem Wisconsin governor primary results from NBC News")
+register_command("daq", dumb_air_quality, "Dumb air quality: simple percent-bad score with a vibe label")
+register_command("wiki", wikipedia_page, "Wikipedia page (title, intro, link) for a search query")
+register_command("clocks", clocks, "Current local time in Vancouver, Creston, Toronto and San Francisco")
